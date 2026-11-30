@@ -13,6 +13,7 @@ const (
 const (
 	PlanID        = "4.3-to-4.4"
 	DanmNamespace = "kube-system"
+	SourceRelease = "4.3"
 	TargetRelease = "4.4"
 	PayloadName   = TargetRelease
 )
@@ -63,7 +64,7 @@ func New() engine.Plan {
 func (plan *plan) Meta() engine.PlanMeta {
 	return engine.PlanMeta{
 		ID:            PlanID,
-		From:          "4.3",
+		From:          SourceRelease,
 		To:            TargetRelease,
 		Description:   "Moves DANM from the danm.k8s.io API group to the danm.io API group without restarting DANM-attached Pods.",
 		Components:    []string{ComponentWebhook, ComponentNetwatcher, ComponentSvcwatcher, ComponentCleaner},

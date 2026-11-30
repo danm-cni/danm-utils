@@ -40,6 +40,8 @@ type preflightReport struct {
 	MtuAtRisk     int            `json:"mtuAtRisk,omitempty"`
 	PrunedObjects int            `json:"prunedObjects,omitempty"`
 	ReservedIPs   int            `json:"reservedIPs,omitempty"`
+	CniConfigNads int            `json:"cniConfigNads,omitempty"`
+	InstallNadCrd bool           `json:"installNadCrd,omitempty"`
 	Architecture  string         `json:"architecture,omitempty"`
 }
 
@@ -163,6 +165,9 @@ func (check *preflight) run(ctx context.Context) error {
 		return err
 	}
 	check.verifyMtu()
+	if err := check.verifyCniConfig(ctx); err != nil {
+		return err
+	}
 	if check.mode == cluster.ModeProduction {
 		check.verifyVlanRanges()
 	}
@@ -469,6 +474,36 @@ func (check *preflight) verifyMtu() {
 	}
 	check.fail("%d IPVLAN networks carry no %s tag: DANM 4.3 gave them the MTU of their parent device, DANM 4.4 gives them 1500. "+
 		"Annotate each with the MTU of its fabric, or pass --accept-default-mtu to accept 1500: %s", len(atRisk), MtuTagKey, listed(atRisk))
+}
+
+func (check *preflight) verifyCniConfig(ctx context.Context) error {
+	for _, network := range check.sources.networks {
+		if network.Spec.Options.CniConfig != (danmtypes.CniConfigRef{}) {
+			check.fail("%s", cniConfigFieldProblem(networkLabel(network)))
+		}
+	}
+	nads, problems := planCniConfigNads(check.sources.networks, CniConfDir)
+	for _, problem := range problems {
+		check.fail("%s", problem)
+	}
+	targetProblems, served, err := verifyNadTargets(ctx, check.handle, nads, true)
+	if err != nil {
+		return err
+	}
+	for _, problem := range targetProblems {
+		check.fail("%s", problem)
+	}
+	check.report.CniConfigNads = len(nads)
+	if len(nads) == 0 {
+		return nil
+	}
+	check.handle.Printf("%d networks are tagged to have their CNI config moved from %s into %d NetworkAttachmentDefinitions, created by step 12.",
+		countNetworks(nads), CniConfDir, len(nads))
+	if !served {
+		check.report.InstallNadCrd = true
+		check.handle.Printf("The cluster does not serve %s %ss, step 2 installs CRD %s.", nadResource.GroupVersion(), nadKind, NadCrdName)
+	}
+	return nil
 }
 
 func (check *preflight) verifyVlanRanges() {

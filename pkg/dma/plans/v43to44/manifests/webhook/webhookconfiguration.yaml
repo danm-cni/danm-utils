@@ -17,7 +17,7 @@ webhooks:
         resources: ["danmnets", "clusternetworks", "tenantnetworks"]
     failurePolicy: Fail
     timeoutSeconds: 25
-    sideEffects: None
+    sideEffects: NoneOnDryRun
     admissionReviewVersions:
     - "v1beta1"
   - name: danm-configvalidation.danm.io

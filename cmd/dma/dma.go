@@ -88,7 +88,7 @@ func newRootCommand() *cobra.Command {
 		newStatusCommand(flags),
 		newExecuteCommand(flags),
 		newRollbackCommand(flags),
-		newShimCommand(flags), newCniCommand(flags),
+		newShimCommand(flags), newCniCommand(flags), newMtuCommand(flags), newCniConfCommand(flags),
 		newVersionCommand(),
 	)
 	return root
@@ -265,6 +265,98 @@ func newCniWaitCommand() *cobra.Command {
 			return nil
 		},
 	}
+}
+
+func newMtuCommand(flags *globalFlags) *cobra.Command {
+	mtu := &cobra.Command{
+		Use:   "mtu",
+		Short: "manage the tags which set the MTU of networks when they are migrated",
+	}
+	mtu.AddCommand(
+		&cobra.Command{
+			Use:   "list",
+			Short: "list the networks, their MTU before and after the migration, and which of them are at risk",
+			Args:  cobra.NoArgs,
+			RunE: func(command *cobra.Command, _ []string) error {
+				handle, err := newHandle(command.Context(), flags)
+				if err != nil {
+					return err
+				}
+				return v43to44.ListMtuTags(command.Context(), handle, command.OutOrStdout())
+			},
+		},
+		&cobra.Command{
+			Use:   "set <kind>/<namespace>/<name> <mtu>",
+			Short: "tag a network with the MTU it is migrated with",
+			Args:  cobra.ExactArgs(2),
+			RunE: func(command *cobra.Command, args []string) error {
+				handle, err := newHandle(command.Context(), flags)
+				if err != nil {
+					return err
+				}
+				return v43to44.SetMtuTag(command.Context(), handle, args[0], args[1], command.OutOrStdout())
+			},
+		},
+		&cobra.Command{
+			Use:   "clear <kind>/<namespace>/<name>",
+			Short: "remove the MTU tag of a network",
+			Args:  cobra.ExactArgs(1),
+			RunE: func(command *cobra.Command, args []string) error {
+				handle, err := newHandle(command.Context(), flags)
+				if err != nil {
+					return err
+				}
+				return v43to44.ClearMtuTag(command.Context(), handle, args[0], command.OutOrStdout())
+			},
+		},
+	)
+	return mtu
+}
+
+func newCniConfCommand(flags *globalFlags) *cobra.Command {
+	cniconf := &cobra.Command{
+		Use:   "cniconf",
+		Short: "manage the tags which move the CNI config of static delegate networks into NetworkAttachmentDefinitions",
+	}
+	cniconf.AddCommand(
+		&cobra.Command{
+			Use:   "list",
+			Short: "list the static delegate networks, their tags and whether the tags can be migrated",
+			Args:  cobra.NoArgs,
+			RunE: func(command *cobra.Command, _ []string) error {
+				handle, err := newHandle(command.Context(), flags)
+				if err != nil {
+					return err
+				}
+				return v43to44.ListCniConfigTags(command.Context(), handle, command.OutOrStdout())
+			},
+		},
+		&cobra.Command{
+			Use:   "set <kind>/<namespace>/<name> [<namespace>/]<nad>",
+			Short: "tag a network with the NetworkAttachmentDefinition to move its CNI config into",
+			Args:  cobra.ExactArgs(2),
+			RunE: func(command *cobra.Command, args []string) error {
+				handle, err := newHandle(command.Context(), flags)
+				if err != nil {
+					return err
+				}
+				return v43to44.SetCniConfigTag(command.Context(), handle, args[0], args[1], command.OutOrStdout())
+			},
+		},
+		&cobra.Command{
+			Use:   "clear <kind>/<namespace>/<name>",
+			Short: "remove the CNI config tag of a network",
+			Args:  cobra.ExactArgs(1),
+			RunE: func(command *cobra.Command, args []string) error {
+				handle, err := newHandle(command.Context(), flags)
+				if err != nil {
+					return err
+				}
+				return v43to44.ClearCniConfigTag(command.Context(), handle, args[0], command.OutOrStdout())
+			},
+		},
+	)
+	return cniconf
 }
 
 func newShimCommand(flags *globalFlags) *cobra.Command {

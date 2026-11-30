@@ -72,8 +72,12 @@ func (installCniBinaries) Detect(ctx context.Context, handle *cluster.Handle) (e
 	if err != nil {
 		return engine.StateNotStarted, err
 	}
+	nadsPresent, err := cniConfigNadsPresent(ctx, handle)
+	if err != nil {
+		return engine.StateNotStarted, err
+	}
 	switch {
-	case installed && !running:
+	case installed && !running && nadsPresent:
 		return engine.StateDone, nil
 	case !installed && !running:
 		return engine.StateNotStarted, nil
@@ -87,6 +91,9 @@ func (installCniBinaries) Execute(ctx context.Context, handle *cluster.Handle) e
 		return err
 	}
 	if err := deleteCniObjects(ctx, handle); err != nil {
+		return err
+	}
+	if err := ensureCniConfigNads(ctx, handle); err != nil {
 		return err
 	}
 	if !handle.Options.NoCanary {
@@ -118,7 +125,7 @@ func (installCniBinaries) Rollback(ctx context.Context, handle *cluster.Handle) 
 		return err
 	}
 	handle.Printf("The CNI binaries backed up as %s are restored on every node.", cniBackupSuffix())
-	return nil
+	return deleteCniConfigNads(ctx, handle)
 }
 
 func cniBackupSuffix() string {

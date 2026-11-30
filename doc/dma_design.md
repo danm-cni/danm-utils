@@ -56,6 +56,14 @@ loss explicitly with `--accept-pruned-fields` (section 5.9).
 - New kind `ReservedIP` plus `ReservedIPList`, registered in `crd/apis/danm/v1/register.go`.
 - New `DanmNet.Status` with `ReservedIPs []NetRipStatus`.
 - New field `DanmNetSpec.Options.Mtu`.
+- New field `DanmNetSpec.Options.CniConfig` (`cniConfig`, tagged `omitzero`), a `CniConfigRef` with
+  `name` and `namespace` members. When set on a static delegate network, the CNI config is read from
+  the `spec.config` of the referenced `NetworkAttachmentDefinition` instead of the
+  `<NetworkID>.conf` file of the node's CNI config directory; `NetworkID` keeps naming the host
+  interfaces. The NAD must hold a single plugin config, not a conflist. `namespace` defaults to the
+  network's own namespace for a `DanmNet`, is always overwritten with the network's own namespace for
+  a `TenantNetwork`, and is mandatory for a `ClusterNetwork` (the ClusterNetwork CRD requires it). 4.3
+  has no counterpart, so a copied network carries none.
 - `DanmNetSpec.Options` and `DanmNetOption.Pool` lost their `omitempty` tag.
 - `IpPool.Start`, `.End`, `.LastIp` had their JSON tag fixed from the misspelled `omitEmpty`
   (which never actually omitted anything) to `omitempty`.
@@ -108,7 +116,7 @@ VLAN or VxLAN TenantNetwork CREATE and DELETE that touches it.
 
   | Hook | Path | Operations | Resources | `sideEffects` |
   | --- | --- | --- | --- | --- |
-  | `danm-netvalidation.danm.io` | `/netvalidation` | CREATE, UPDATE | danmnets, clusternetworks, tenantnetworks | `None` |
+  | `danm-netvalidation.danm.io` | `/netvalidation` | CREATE, UPDATE | danmnets, clusternetworks, tenantnetworks | `NoneOnDryRun` |
   | `danm-configvalidation.danm.io` | `/confvalidation` | CREATE, UPDATE | tenantconfigs | `None` |
   | `danm-netdeletion.danm.io` | `/netdeletion` | DELETE | danmnets, clusternetworks, tenantnetworks | `NoneOnDryRun` |
   | `reservedipvalidation.danm.io` | `/reservedip` | CREATE, UPDATE, DELETE | reservedips | `NoneOnDryRun` |
@@ -123,8 +131,20 @@ VLAN or VxLAN TenantNetwork CREATE and DELETE that touches it.
   of a network that has Pods connected to it.
 - On DELETE of a TenantNetwork, the netdeletion hook frees its VNI in the TenantConfig, and on DELETE
   of any network it deletes the ReservedIPs labelled with that network.
+- A new validator, `validateCniConfig` (`pkg/admit/netvalidators.go`), accepts `Options.cniConfig`
+  only on static delegates, requires the referenced NAD to exist, and refuses to add, change or remove
+  it while Pods are connected to the network. It runs after the automated-update fast path, which is
+  unchanged.
+- The network hooks now write to NADs, which is why `danm-netvalidation.danm.io` became
+  `NoneOnDryRun`. Outside dry runs, a network CREATE or UPDATE referencing a NAD through `cniConfig`
+  annotates that NAD with `danm.io/cni-config-only: "true"`; an UPDATE dropping or changing the
+  reference, and a DELETE, remove the annotation from the previously referenced NAD unless another
+  `DanmNet`, `TenantNetwork` or `ClusterNetwork` still references it (`pkg/admit/nadref.go`). The
+  hooks only touch NADs for networks which carry a `cniConfig`.
 - The webhook's ClusterRole gains `tenantnetworks`, `tenantnetworks/status`, `clusternetworks`,
-  `clusternetworks/status` and `reservedips`.
+  `clusternetworks/status`, `reservedips` and `danmnets`, since the NAD reference check lists all
+  three network kinds in either mode, and `k8s.cni.cncf.io` `network-attachment-definitions` with
+  `get` and `update`.
 
 ### 2.6 Pod and Service annotation keys
 
@@ -147,9 +167,16 @@ become `danm.io/*`.
 `integration/cni_config/00-danm.conf` is **byte-identical** between `v4.3.0` and `master`. There is
 nothing to migrate in the CNI configuration directory, and `dma` must not touch it.
 
+The per-network static delegate config files in that directory need no migration either. 4.4 still
+reads `<NetworkID>.conf` from it for every static delegate network without `Options.cniConfig`
+(section 2.3). A network the operator tags is moved onto a NAD holding its config (section 4.5);
+`dma` reads its file for that, and never writes the directory.
+
 The only CNI-side change is `integration/cni_config/danm_rbac.yaml`: the `caas:danm` ClusterRole
-moves to the new group and gains `reservedips`, `tenantnetworks/status`, `clusternetworks/status`
-and `reservedips/status`. This is a cluster object, not a node file.
+moves to the new group and gains `reservedips`, `tenantnetworks/status`, `clusternetworks/status`,
+`reservedips/status`, and `get` on `k8s.cni.cncf.io` `network-attachment-definitions`, with which
+the CNI binary reads the config of a network referencing a NAD. This is a cluster object, not a node
+file.
 
 ### 2.8 Go import path
 
@@ -171,7 +198,10 @@ built, not to the migration.
   `ClusterNetwork` is served. 4.4 netwatcher records the parent device of NADs it patched in the
   `danm.io/parent-device` and `danm.io/patched-master` annotations. NADs patched by 4.3 carry
   neither, and are resolved by the host link lookup fallback in `resolveNadParentDevice`, so there
-  is nothing to migrate.
+  is nothing to migrate. 4.4 netwatcher also ignores every NAD annotated
+  `danm.io/cni-config-only` (section 2.5) and removes the host interfaces it created for it, since
+  such a NAD only holds the config of a DANM network. 4.3 netwatcher does not know the annotation,
+  and no NAD carries it before the 4.4 webhook of step 10 is live.
 - **cleaner** from this repository uses the `danm.io` client, `danmep.DeleteDanmep` and
   `ipam.GarbageCollectIps` since commits `223d8b4` and `033a48d`, so it only works against 4.4. It
   also runs leader election on a Lease, and relies on the `DanmEp` ReservedIP labels of section 2.3
@@ -205,7 +235,11 @@ instead.
 - A `--mode` flag exists only to override detection. Overriding to a mode that contradicts the
   detected source objects additionally requires `--force`.
 
-## 4. MTU migration
+## 4. Network tagging
+
+The operator steers how individual networks are migrated with annotations on the old-group network
+objects: the MTU tag (sections 4.1 to 4.4) and the CNI config tag (sections 4.5 to 4.8). Step 6
+reads both and strips them from the copy.
 
 ### 4.1 The problem
 
@@ -282,6 +316,113 @@ Tagging must happen before step 6 runs. 4.4's `validateMtuChange`
 (`pkg/admit/netvalidators.go:239`) refuses to lower the MTU of a network that has Pods connected, so a
 wrong value baked in at step 6 cannot simply be corrected downward afterwards; it needs a rollback
 of step 6, a re-tag, and a re-run.
+
+### 4.5 CNI config: the problem
+
+A static delegate network, one whose `NetworkType` is none of `ipvlan`, `macvlan`, `sriov` or empty,
+is configured in 4.3 by the file `<NetworkID>.conf` in the CNI config directory of every node, the
+`cniDir` of `00-danm.conf`, `/etc/cni/net.d` by default. 4.4 can read it from a NAD instead, through
+`Options.cniConfig` (section 2.3), which frees `NetworkID` from naming a file.
+
+Converting a network after the migration is impractical: the 4.4 webhook refuses to add `cniConfig`
+to a network with Pods connected, so a live network would have to be drained first. The copies of
+step 6 are written while no webhook covers `danm.io`, which makes the migration the one window in
+which the reference can be added to a network in use without disturbing its Pods. `dma` does so for
+the networks the operator tags.
+
+### 4.6 CNI config: tagging mechanism
+
+The operator tags the **old-group** network object with the name of the NAD to create:
+
+```
+dma.danm.io/cni-config: "<name>"
+dma.danm.io/cni-config: "<namespace>/<name>"
+```
+
+- The name must be a valid object name, the namespace a valid namespace name.
+- `DanmNet`: the namespace defaults to the network's own.
+- `TenantNetwork`: the namespace must be omitted or be the network's own. 4.4 would substitute it
+  silently; `dma` fails instead, so a tag naming another tenant's namespace is never quietly
+  reinterpreted.
+- `ClusterNetwork`: the namespace is mandatory.
+- Only static delegate networks may be tagged.
+- Several networks may name the same NAD. Their configs must then be identical, which in practice
+  means they share a `NetworkID`.
+
+Subcommands, mirroring the MTU ones:
+
+```
+dma cniconf list                                       inventory and verdicts
+dma cniconf set   <kind>/<ns>/<name> [<namespace>/]<name>   write the annotation
+dma cniconf clear <kind>/<ns>/<name>                   remove it
+```
+
+`dma cniconf list` prints every static delegate network with its kind, namespace, name,
+`NetworkType`, `NetworkID`, the file it is configured from, the current tag, the resolved NAD
+reference, and a verdict on the tag, which includes the file checks of section 4.7 run against the
+`dma` Pod's mount. `set`
+validates the tag against the rules above before writing it. Like the MTU edits, these are
+reversible annotation edits, need no typed token, and print a before and after.
+
+### 4.7 CNI config: reading the node files
+
+The config exists only as a file on the nodes. The `dma` Pod mounts the CNI config directory of its
+own node read-only at `/host/cni/net.d` (section 8), and reads `<NetworkID>.conf` of each tagged
+network from there and nothing else; `00-danm.conf` and the kubeconfig it names are never read.
+
+`dma` assumes uniform hosts: the static delegate configs are the same on every node, so the file on
+the node `dma` runs on, a control plane node, is the config of the network cluster-wide. It does not
+verify this on the other nodes. A network whose config legitimately differs per node must not be
+tagged, since one NAD cannot hold per-node configs.
+
+The host directory is the DANM default `/etc/cni/net.d`. An installation whose `cniDir` differs
+changes the `hostPath` of the volume in the `dma` manifest; the mount point inside the container is
+fixed.
+
+A tagged network fails when:
+
+- its file is missing, or the mount itself is
+- the file is not a JSON object, or is a conflist with `plugins`, which 4.4 refuses from a NAD
+- another network naming the same NAD has a file with different content
+
+### 4.8 CNI config: where it takes effect
+
+- **Step 1** validates every tag: the rules of section 4.6, the target namespace existing, and no
+  conflicting NAD (below). It reads the files of the tagged networks and applies the checks of
+  section 4.7. Findings fail the step; there is no override, the remedy is fixing or clearing the
+  tag. When the cluster does not serve the NAD API (`k8s.cni.cncf.io/v1`
+  `network-attachment-definitions`), it reports that step 2 installs it, and records that in its
+  report.
+- **Step 2** installs the NAD CRD when any network is tagged and the NAD API is not served, see
+  step 2.
+- **Step 6** sets `Spec.Options.CniConfig` of the copy to the resolved reference and strips the
+  annotation. The NAD does not exist yet, which is harmless: no webhook covers `danm.io`, and nothing
+  reads the reference until the 4.4 CNI. The 4.3 CNI keeps reading the file.
+- **Step 12** reads the files again, applies the same checks, and creates the NADs before the canary,
+  failing before anything is written on any finding. `spec.config` is the file's content byte for
+  byte, and `dma` sets `danm.io/cni-config-only: "true"` on the NAD itself, as the 4.4 webhook would
+  have when the network was created with the reference. 4.4 applies the same patches to the config
+  whichever its source (`getStaticCniConfig`: name, master, IPAM, MTU), so the delegate receives
+  exactly what it received from the file.
+
+The NADs are created no earlier than step 12 because of 4.3 netwatcher. If it discovered the NAD API
+at start-up, it handles every NAD as a network: it creates VLAN and VxLAN host interfaces from the
+`master`, `vlan` and `vxlan` fields of the config and rewrites `master` in it, and it does not know
+the `danm.io/cni-config-only` annotation. Step 11 replaces it with 4.4 netwatcher, which ignores
+annotated NADs. They are created no later than step 12 either, since its canary is the first 4.4 CNI
+ADD.
+
+An existing NAD of the tagged name is reused only when it carries `danm.io/cni-config-only` and the
+same config, which is what an earlier run of step 12 leaves. Any other NAD of that name fails steps 1
+and 12: an unannotated NAD is a network netwatcher or Multus manages, and annotating it would make
+4.4 netwatcher remove its host interfaces.
+
+The node files are left in place. 4.4 no longer reads them for tagged networks, the rollback of step
+12 relies on them, and removing them after the plan is the operator's call; step 14 lists them.
+
+Tagging must happen before step 6 runs. A tag added later is not applied: step 13 reports it as
+non-IPAM drift, and 4.4 refuses to add `cniConfig` to a network with Pods connected. Changing a tag
+after step 6 needs a rollback of step 6, a re-tag, and a re-run, as for the MTU.
 
 ## 5. Architecture
 
@@ -584,6 +725,9 @@ dma rollback --plan 4.3-to-4.4 --step 6
 dma mtu list
 dma mtu set   <kind>/<ns>/<name> <value>
 dma mtu clear <kind>/<ns>/<name>
+dma cniconf list
+dma cniconf set   <kind>/<ns>/<name> [<namespace>/]<name>
+dma cniconf clear <kind>/<ns>/<name>
 dma shim status
 dma shim remove
 ```
@@ -647,6 +791,18 @@ above 4094 currently set in its `alloc` bitmask, and the TenantNetworks holding 
 operator clears it on the 4.3 side: TenantNetworks holding a VNI above 4094 are moved first, then
 the `vniRange` is trimmed. `dma` only reports; it does not fix.
 
+It fails on any source network carrying `spec.Options.cniConfig`. The field means nothing to 4.3,
+but its non-structural `v1beta1` CRDs store it, the 4.4 schema knows it so the pruning check passes
+it, and step 6 would carry it over. The copy would then switch the network to a NAD-held config
+behind the back of the running Pods, written while no webhook covers `danm.io`: the NAD is never
+checked to exist, never annotated, and a TenantNetwork's reference keeps whatever namespace it names,
+which 4.4 would read from another tenant's namespace. There is no override; the operator removes the
+field from the old-group object, where 4.3 ignores it anyway, and tags the network with
+`dma.danm.io/cni-config` instead if a NAD is wanted.
+
+It validates the CNI config tags, reading the node files of the tagged networks, as described in
+section 4.8.
+
 It validates the ReservedIP replication tags already present on `DanmEp`s with the checks of
 step 9, and in lightweight mode fails on any such tag. It warns, as step 9 does, about a tagged
 `DanmEp` whose Pod asks for the tagged address dynamically.
@@ -698,6 +854,21 @@ not about to create the opposite mode's set in the new group.
 
 Rollback deletes the new CRDs, which is safe while they hold no objects.
 
+**NAD CRD.** When any old-group network carries the CNI config tag (section 4.6) and the cluster does
+not serve the NAD API, the step also installs the `network-attachment-definitions.k8s.cni.cncf.io`
+CRD, the Network Plumbing Working Group definition, once the `danm.io` set is established. It goes
+in here rather than at step 12, where the NADs are created, because the 4.4 webhook of step 10 reads
+NADs to validate `cniConfig`, and 4.4 netwatcher of step 11 discovers the NAD API only at start-up.
+4.3 netwatcher, which also discovers only at start-up, does not notice it, and no NAD exists before
+step 12 anyway. A cluster which already serves the NAD API, typically through Multus, is left alone.
+
+The decision is taken from the tags present when the step runs. A network tagged after step 2, in a
+cluster without the NAD API, fails step 12, which then asks for step 2 to be rolled back and run
+again.
+
+Rollback deletes the NAD CRD only when this step installed it, and only while it holds no NAD;
+otherwise nothing is deleted.
+
 Implementation notes:
 
 - The mode is the one recorded by step 1, or `--mode` when step 2 is forced ahead of step 1; with
@@ -713,12 +884,24 @@ Implementation notes:
 - Rollback, and the revert on failure, delete every existing `danm.io` CRD of the plan, and only after
   confirming that none of them holds an object; otherwise nothing is deleted. They wait until the deleted CRDs are gone,
   so that the step can run again at once.
+- The NAD CRD is embedded under `pkg/dma/plans/v43to44/manifests/nad/` and is not part of the atomic
+  `danm.io` set. Whether it is needed is decided by listing the old-group networks for the tag and
+  asking discovery for `k8s.cni.cncf.io/v1`. Before creating it, the step records that it installs it
+  in its state record, which is what rollback, the revert on failure and `Detect` read; an existing
+  CRD of that name is taken as it is. It is gated on `Established` like the rest, and a failure
+  reverts the `danm.io` set as well.
+- `Detect` additionally reads the step as `Partial` when it recorded the NAD CRD and that CRD is not
+  established.
+- Rollback and the revert check the NAD CRD for objects before anything is deleted, and delete it
+  after the `danm.io` CRDs are gone.
 
 ### Step 3: `install-new-rbac`
 
 Adds ClusterRoles and ClusterRoleBindings for the new group alongside the existing ones, covering
-`caas:danm` (including `reservedips` and the new `/status` subresources), `caas:danm-webhook`
-(including `tenantnetworks`, `clusternetworks`, their `/status` subresources and `reservedips`),
+`caas:danm` (including `reservedips`, the new `/status` subresources and `get` on
+`network-attachment-definitions`), `caas:danm-webhook` (including `danmnets`, `tenantnetworks`,
+`clusternetworks`, their `/status` subresources, `reservedips`, and `get` and `update` on
+`network-attachment-definitions`),
 `netwatcher`, `svcwatcher` (including `coordination.k8s.io` `leases` get, create and update) and
 `caas:danm-cleaner`. Both groups are authorised for the duration of the migration.
 
@@ -979,6 +1162,10 @@ Transformation rules:
 - leave `Status.ReservedIPs` empty, as 4.3 has no counterpart
 - drop every field the 4.4 schema prunes, only when step 1 recorded an acceptance of pruned fields;
   without one, such an object fails the step instead (section 5.9)
+- apply the `dma.danm.io/cni-config` tag to `Spec.Options.CniConfig`, resolved as in section 4.6,
+  then strip the annotation from the copy
+- never carry a `Options.cniConfig` of the source: a source network carrying one fails the step, as
+  in step 1, since the old group can have changed since then
 - for every `TenantConfig` `HostDevices` entry of `vniType: vxlan`, resize the `alloc` bitmask to
   `MaxAllowedVniVxlan + 1` = 100001 bits, keeping every set bit (section 2.4): decode with
   `bitarray.NewBitArrayFromBase64`, create the target with `bitarray.NewBitArray`, set each bit that
@@ -1003,6 +1190,16 @@ is not locked either.
 
 Rollback deletes the new-group copies. The old group is still live and authoritative, so the risk is
 nil.
+
+Rollback also releases the NADs those networks referenced. The NADs of tagged copies are created and
+deleted by step 12, which LIFO rollback has already undone. But once step 10 had the 4.4 webhook
+live, network objects created or updated in the new group could reference NADs of their own, and the
+webhook annotated those `danm.io/cni-config-only`. LIFO rollback guarantees the 4.4 webhook
+is gone when this rollback deletes the networks, so nothing removes the annotation, and on a later
+re-run 4.4 netwatcher would ignore that NAD and remove its host interfaces (section 2.9). Before
+deleting, rollback therefore resolves the `cniConfig` of every new-group network as the webhook does
+and removes the annotation from each NAD referenced. Every new-group network goes, so no reference
+survives that would keep it.
 
 Implementation notes:
 
@@ -1029,6 +1226,18 @@ Implementation notes:
   rollback of step 2 from deleting the CRDs.
 - Listing tolerates a missing CRD on either side, so that `dma status` still reports after step 14
   has removed the old group, and before step 2 has installed the new one.
+- The `cniConfig` check reads the typed source, after pruning, and is collected and reported like the
+  prune check. It is not covered by `--accept-pruned-fields`.
+- The CNI config tag is validated against the rules of section 4.6 again, without reading the nodes;
+  the files are read by steps 1 and 12. An invalid tag fails the object like an invalid MTU tag.
+- Rollback leaves tagged NADs that still exist alone when their network is a copy: they are step 12's,
+  and are gone unless step 12 failed to delete them, which its own rollback reports.
+- The NAD release of rollback resolves a reference with the namespace rules of section 2.3:
+  `TenantNetwork` its own namespace, `DanmNet` its own namespace when none is named, `ClusterNetwork`
+  the named one. It removes only the `danm.io/cni-config-only` key with an update retried on
+  conflict, and tolerates a missing NAD and a cluster without the NAD API. It runs before the
+  networks are deleted, so a failed release leaves the networks in place and the rollback can be
+  retried.
 - The warning is raised through the step's `Warnings`, so the runner shows it above the confirmation
   prompt and on a dry run, and the plan repeats it as an advisory for as long as step 6 reads as
   `Done` and step 14 does not.
@@ -1239,8 +1448,8 @@ Implementation notes:
 Patches the `webhook` workload recorded by step 1 to the resolved 4.4 image, and replaces the
 `MutatingWebhookConfiguration` with the `admissionregistration.k8s.io/v1` form carrying the four
 hooks of section 2.5: `danm-netvalidation.danm.io`, `danm-configvalidation.danm.io`,
-`danm-netdeletion.danm.io` and `reservedipvalidation.danm.io`, with `sideEffects` and
-`admissionReviewVersions` set, `UPDATE` enabled, rules scoped to `danm.io`, and the CA bundle
+`danm-netdeletion.danm.io` and `reservedipvalidation.danm.io`, with `sideEffects` (`NoneOnDryRun`
+on both network hooks and on the ReservedIP hook) and `admissionReviewVersions` set, `UPDATE` enabled, rules scoped to `danm.io`, and the CA bundle
 regenerated.
 
 The webhook goes first so the new API is validated before anything begins writing to it in anger.
@@ -1383,6 +1592,13 @@ and its entrypoint also writes CNI configuration files, which this migration mus
 Instead `dma` creates a short-lived **copier DaemonSet** running the `dma` image itself, mounting
 exactly one hostPath, `/opt/cni/bin`. There is no `/etc/cni/net.d` mount.
 
+**NADs of tagged networks.** When step 1 found CNI config tags, the step first reads the files again
+from the `dma` Pod's mount, applies the checks of section 4.7 again, and creates one NAD per distinct tagged reference, annotated `danm.io/cni-config-only`, as described in
+section 4.8. Any finding fails the step before a NAD is created or a binary copied. The NADs created
+or found identical are recorded in the step's state record by namespace and name, before the first
+one is created. This happens before the canary, since the canary is the first 4.4 CNI ADD, and the
+4.4 CNI of a tagged network reads its NAD, not its file.
+
 Per node the copier:
 
 1. backs up the existing `danm` and `fakeipam` to `danm.dma-bak-<planID>` and
@@ -1406,7 +1622,8 @@ node, asserts it receives an IP from the new-group object's pool, and deletes it
 copier DaemonSet roll across the remaining nodes. `--no-canary` skips this.
 
 Rollback runs the same copier in restore mode, renaming each `.dma-bak-<planID>` back over the live
-name. Keeping the backup node-local avoids ever having to store binaries in cluster state.
+name. Keeping the backup node-local avoids ever having to store binaries in cluster state. Only once
+every node runs the 4.3 binary again, which reads the files, does it delete the recorded NADs.
 
 Implementation notes:
 
@@ -1433,6 +1650,10 @@ Implementation notes:
   copier or canary object exists, `NotStarted` otherwise.
 - `--binary-image` names the image the copier runs, for the case where the binaries are not in the
   `dma` image; otherwise the copier runs the assistant's own image, resolved as the shim's is.
+- The canary network is still any new-group network with an IPv4 allocation; a tagged one exercises
+  its NAD as well.
+- `Detect` additionally requires every recorded NAD to exist with the annotation and the config it
+  was created with.
 
 ### Step 13: `resync-and-verify`
 
@@ -1468,6 +1689,12 @@ Non-IPAM changes are not applied. The step reports them, without failing, as the
 according to the warning of step 6: network and `TenantConfig` objects whose spec drifted outside
 IPAM fields, and objects created in or deleted from the old group after step 6. The operator applies
 whatever is still wanted to the new group by hand.
+
+Drift is a difference, not a direction, so a change made to the new-group copy through the 4.4
+webhook is reported the same way, and left in place. This includes a `cniConfig` added to a copy after
+step 10, and a `cniConfig` or CNI config tag added to an old-group network after step 6 is reported
+rather than carried over, like any other non-IPAM change. A tagged network whose tag is unchanged
+never reads as drift, since the transformation sets the same reference again.
 
 Implementation notes:
 
@@ -1544,6 +1771,9 @@ Runs in this order:
 When step 1 recorded an acceptance of pruned fields, the confirmation prompt states how many objects
 lose fields for good, since the old-group objects deleted here are their last copy (section 5.9).
 
+When step 12 created NADs for tagged networks, the step reports, without acting on them, the node
+files `<NetworkID>.conf` 4.4 no longer reads, for the operator to remove.
+
 **Irreversible.** Requires the plan ID as its typed confirmation token, and refuses to run unless
 steps 1 to 13 are all `Done`, every node reports the new binary installed, no Pod carries only the
 old annotation, and no template of a component rolled in step 11 carries only the old key. A node
@@ -1613,9 +1843,13 @@ ClusterRoleBinding. The ClusterRole needs:
   canary and the copier
 - core Services, Secrets and ServiceAccounts: create, update and delete, for the annotation shim
 - `batch` Jobs: create, get, list, delete, for the canary copier and `dma shim status`
+- `k8s.cni.cncf.io` NetworkAttachmentDefinitions: get, create, update and delete, for the NADs of
+  tagged networks (step 12) and the NAD release of step 6's rollback
+- core Namespaces: get, for the namespace check of the CNI config tag
 
-The Pod itself needs no host mounts; the copier DaemonSet it creates carries the `/opt/cni/bin`
-mount. It exposes its own name and namespace through the downward API as `DMA_POD_NAME` and
+The Pod has one host mount: the node's CNI config directory, `/etc/cni/net.d` by default, read-only
+at `/host/cni/net.d`, from which it reads the static delegate configs of tagged networks (section
+4.7). The copier DaemonSet it creates carries the `/opt/cni/bin` mount. It exposes its own name and namespace through the downward API as `DMA_POD_NAME` and
 `DMA_POD_NAMESPACE`, from which `dma` finds its own image for the annotation shim.
 
 The operator runs subcommands with `kubectl exec`. The Pod is scheduled onto a control plane node
@@ -1658,8 +1892,8 @@ repository alone. An implementer starting from a clean context needs these.
 A local clone of the DANM project exists at `/home/levo/work/danm`.
 
 - 4.3 is the `v4.3.0` tag.
-- 4.4 is the `master` branch HEAD, at the time of writing commit `2ea72cb` ("Replace DanmEp
-  selectableFields with label based filtering").
+- 4.4 is the `master` branch HEAD, at the time of writing commit `7320be4` ("Adding new cniConfig
+  Option to Network API").
 
 Every delta documented in section 2 was derived by diffing those two revisions. The Go module cache
 contains only the single pinned commit, so the clone is required to inspect 4.3 at all.
@@ -1669,13 +1903,19 @@ contains only the single pinned commit, so the clone is required to inspect 4.3 
 `danm-utils/go.mod` pins the 4.4 baseline of A.1:
 
 ```
-github.com/danm-cni/danm v0.0.0-20261111105820-2ea72cb3eb13
+github.com/danm-cni/danm v0.0.0-20261130145311-7320be4558bb
 ```
 
 It contains the ReservedIP API, the `GarbageCollectIps` based freeing `cleaner` depends on, the
 netwatcher and svcwatcher refactors, the October 2026 security updates, the `danm.io` ReservedIP
-label fix, and the label based `isAddressShared`. Neither the embedded CRDs nor the payload binaries
-need CRD field selectors any more.
+label fix, the label based `isAddressShared`, and the `cniConfig` option. Neither the embedded CRDs
+nor the payload binaries need CRD field selectors any more.
+
+The `cniConfig` commit raised DANM's `go` directive to `1.27.4`, so this repository's `go.mod` moves
+to at least `go 1.27.4` with the bump, and the `golang:1.27` builder image of `scm/build/Dockerfile`
+must provide 1.27.4 or newer. Moving to it refreshes, from the same commit, the embedded CRDs (the
+`cniConfig` schema), the `cni` and `webhook` ClusterRoles (the NAD rules and `danmnets`), and the
+embedded webhook configuration (`sideEffects: NoneOnDryRun` on `danm-netvalidation.danm.io`).
 
 The `/payload/4.4` binaries are built from the pinned module (section 5.7), and the embedded CRDs are
 copied from the same commit (A.3), so a stale pin ships a stale CNI binary and stale schemas. **Bump
@@ -1696,6 +1936,7 @@ of the plan fails if an embedded CRD declares `selectableFields` again.
 | netwatcher RBAC and template | DANM `integration/manifests/netwatcher/{0netwatcher_rbac,netwatcher_ds}.yaml` |
 | svcwatcher RBAC and template | DANM `integration/manifests/svcwatcher/{0svcwatcher_rbac,svcwatcher_ds}.yaml` |
 | cleaner RBAC and template | danm-utils `integration/manifests/cleaner/cleaner.yaml` |
+| NAD CRD | the Network Plumbing Working Group `NetworkAttachmentDefinition` CRD, `k8s.cni.cncf.io/v1` |
 
 The CRDs are embedded verbatim under `pkg/dma/plans/v43to44/manifests/crds/<mode>/`. Step 1 reads
 their schemas for its pruning check, step 2 applies them.
@@ -1725,8 +1966,7 @@ optional component, at the configured name and namespace and with the resolved i
 manifest of this repository carries the same fixes, being the source the embedded copy is taken
 from.
 
-The copier DaemonSet, canary Job and canary Pod of step 12 have no upstream source either; they are
-embedded under `pkg/dma/plans/v43to44/manifests/cni/`, and the upstream `danm-cni` DaemonSet is
+The copier DaemonSet, canary Job and canary Pod of step 12 have no upstream source either; they are embedded under `pkg/dma/plans/v43to44/manifests/cni/`, and the upstream `danm-cni` DaemonSet is
 deliberately not used, for the reasons in step 12.
 
 The annotation shim's objects have no upstream source, `dma` defines them. They are embedded under
@@ -1801,8 +2041,16 @@ Recorded here so they are not relitigated:
   object. Steps find their objects by name, or by what they recorded in state.
 - Step 3 adds separate ClusterRoles and ClusterRoleBindings named `danm:<component>-4.4`, one per
   component, carrying the full 4.4 rules, bound to the ServiceAccounts of the recorded workloads and
-  to the CNI identity named by `--cni-subject` or `cni_subject`, which has no default. `dma` never reads CNI configuration or kubeconfig files. The 4.3 RBAC
+  to the CNI identity named by `--cni-subject` or `cni_subject`, which has no default. `dma` never reads `00-danm.conf` or kubeconfig files; the only node files it reads are the static delegate configs of tagged networks (section 4.7). The 4.3 RBAC
   is never patched.
 - Preflight hard-fails on any field the 4.4 schema would prune, overridable with
   `--accept-pruned-fields`. The acceptance is all or nothing, recorded in state by step 1, applies to
   every later copy and resync, and is not implied by `--force` (section 5.9).
+- A migrated network gets `Options.cniConfig` only from the `dma.danm.io/cni-config` tag (section
+  4.6); a `cniConfig` already on a source network fails steps 1 and 6, with no override. The tagged
+  network's node file is read from the `dma` Pod's own node, assuming uniform hosts. Step 6 sets
+  the reference, step 12 creates the NADs, never earlier, because 4.3 netwatcher would handle them
+  as networks. Rollback of step 6 removes the `danm.io/cni-config-only` annotation from every NAD a
+  deleted new-group network referenced.
+- A missing NAD API is not a preflight failure when networks are tagged: step 2 installs the embedded
+  NAD CRD, and its rollback removes it only when it installed it and it is empty.

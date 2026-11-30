@@ -8,9 +8,15 @@ rules:
   resources:
   - tenantconfigs
   - danmeps
+  - danmnets
   - tenantnetworks
   - tenantnetworks/status
   - clusternetworks
   - clusternetworks/status
   - reservedips
   verbs: ["*"]
+- apiGroups:
+  - k8s.cni.cncf.io
+  resources:
+  - network-attachment-definitions
+  verbs: ["get", "update"]
