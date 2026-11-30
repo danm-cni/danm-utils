@@ -58,6 +58,17 @@ func (installNewCrds) Detect(ctx context.Context, handle *cluster.Handle) (engin
 			return engine.StatePartial, nil
 		}
 	}
+	recorded, err := nadCrdRecorded(ctx, handle)
+	if err != nil || !recorded {
+		return engine.StateDone, err
+	}
+	established, err := nadCrdEstablished(ctx, handle)
+	if err != nil {
+		return engine.StateNotStarted, err
+	}
+	if !established {
+		return engine.StatePartial, nil
+	}
 	return engine.StateDone, nil
 }
 
@@ -88,6 +99,9 @@ func (step installNewCrds) Execute(ctx context.Context, handle *cluster.Handle) 
 		return revertNewCrds(handle, err)
 	}
 	handle.Printf("The danm.io CRDs of %s mode are established.", handle.Mode)
+	if err := installNadCrd(ctx, handle); err != nil {
+		return revertNewCrds(handle, err)
+	}
 	return nil
 }
 
@@ -200,6 +214,9 @@ func revertNewCrds(handle *cluster.Handle, cause error) error {
 }
 
 func deleteNewCrds(ctx context.Context, handle *cluster.Handle) error {
+	if err := verifyNadCrdEmpty(ctx, handle); err != nil {
+		return err
+	}
 	installed, err := installedNewCrds(ctx, handle)
 	if err != nil {
 		return err
@@ -230,11 +247,15 @@ func deleteNewCrds(ctx context.Context, handle *cluster.Handle) error {
 		}
 		handle.Printf("Deleted CRD %s.", kind.NewCrdName())
 	}
-	return wait.PollUntilContextTimeout(ctx, crdPollInterval, crdWaitTimeout, true, func(ctx context.Context) (bool, error) {
+	err = wait.PollUntilContextTimeout(ctx, crdPollInterval, crdWaitTimeout, true, func(ctx context.Context) (bool, error) {
 		remaining, err := installedNewCrds(ctx, handle)
 		if err != nil {
 			return false, err
 		}
 		return len(remaining) == 0, nil
 	})
+	if err != nil {
+		return err
+	}
+	return deleteNadCrd(ctx, handle)
 }

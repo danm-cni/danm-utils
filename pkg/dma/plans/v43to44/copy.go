@@ -75,6 +75,9 @@ func (copyNetworkObjects) Rollback(ctx context.Context, handle *cluster.Handle) 
 	if handle.Mode == cluster.ModeUnknown {
 		return errors.New("the deployment mode is unknown, run step 1 first or name the mode with --mode")
 	}
+	if err := releaseCniConfigNads(ctx, handle); err != nil {
+		return err
+	}
 	return deleteCopies(ctx, handle, networkKinds(handle.Mode))
 }
 
@@ -136,6 +139,12 @@ func copyKinds(ctx context.Context, handle *cluster.Handle, kinds []apiKind) err
 			if len(fields) > 0 {
 				handle.Warnf("the copy of %s %s loses fields the DANM %s schema does not know, accepted with --accept-pruned-fields: %s",
 					kind.Kind, name, TargetRelease, strings.Join(fields, ", "))
+			}
+			if isNetworkKind(kind) {
+				if problem := sourceCniConfigProblem(kind, pruned); problem != "" {
+					problems = append(problems, problem)
+					return nil
+				}
 			}
 			desired, err := transformed(kind, pruned)
 			if err != nil {
@@ -244,11 +253,22 @@ func transformedNetwork(kind apiKind, source *unstructured.Unstructured) (*unstr
 	if err != nil {
 		return nil, err
 	}
-	copied := &danmtypes.DanmNet{ObjectMeta: copiedMeta(network.ObjectMeta, MtuTagKey), Spec: network.Spec}
+	cniConfig, cniTagged, err := ParseCniConfigTag(network)
+	if err != nil {
+		return nil, err
+	}
+	copied := &danmtypes.DanmNet{ObjectMeta: copiedMeta(network.ObjectMeta, MtuTagKey, CniConfigTagKey), Spec: network.Spec}
 	if tagged {
 		copied.Spec.Options.Mtu = mtu
 	}
+	if cniTagged {
+		copied.Spec.Options.CniConfig = cniConfig
+	}
 	return encodeCopy(kind, copied)
+}
+
+func isNetworkKind(kind apiKind) bool {
+	return kind == kindDanmNet || kind == kindTenantNetwork || kind == kindClusterNetwork
 }
 
 func transformedTenantConfig(source *unstructured.Unstructured) (*unstructured.Unstructured, error) {

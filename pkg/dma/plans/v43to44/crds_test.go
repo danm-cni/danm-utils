@@ -46,6 +46,10 @@ func (fixture *crdFixture) handle(t *testing.T) (*cluster.Handle, *bytes.Buffer)
 	for _, kind := range newKinds {
 		listKinds[kind.NewResource()] = kind.Kind + "List"
 	}
+	for _, kind := range oldKinds {
+		listKinds[kind.OldResource()] = kind.Kind + "List"
+	}
+	listKinds[nadResource] = nadKind + "List"
 	kube := kubefake.NewSimpleClientset()
 	out := &bytes.Buffer{}
 	return &cluster.Handle{

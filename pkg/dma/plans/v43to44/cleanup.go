@@ -117,7 +117,10 @@ func (removeOldApi) Execute(ctx context.Context, handle *cluster.Handle) error {
 	if err := dropOldInterfacesKey(ctx, handle); err != nil {
 		return err
 	}
-	return removeCniBackups(ctx, handle)
+	if err := removeCniBackups(ctx, handle); err != nil {
+		return err
+	}
+	return reportCniConfigFiles(ctx, handle)
 }
 
 func (removeOldApi) Rollback(_ context.Context, _ *cluster.Handle) error {
