@@ -587,3 +587,22 @@ func TestRegistryRejectsDuplicates(t *testing.T) {
 		t.Fatalf("the wrong plan was found: %s", found.Meta().ID)
 	}
 }
+
+func TestRegistryRefusesAnAmbiguousRelease(t *testing.T) {
+	registry := NewRegistry()
+	upstream := plan(step(1, "first", PhasePreflight, true), step(2, "cleanup", PhaseCleanup, false))
+	companion := plan(step(1, "first", PhasePreflight, true), step(2, "cleanup", PhaseCleanup, false))
+	companion.meta.ID = "vendor-4.3-to-4.4"
+	for _, testPlan := range []*fakePlan{upstream, companion} {
+		if err := registry.Register(testPlan); err != nil {
+			t.Fatalf("a valid plan was rejected: %v", err)
+		}
+	}
+	_, err := registry.Find("4.3", "4.4")
+	if err == nil || !strings.Contains(err.Error(), "plans 4.3-to-4.4, vendor-4.3-to-4.4 all migrate from 4.3 to 4.4") {
+		t.Fatalf("an ambiguous release is not refused: %v", err)
+	}
+	if found, err := registry.Get("vendor-4.3-to-4.4"); err != nil || found != companion {
+		t.Fatalf("a plan sharing its releases cannot be found by ID: %v", err)
+	}
+}

@@ -96,6 +96,11 @@ type PlanMeta struct {
 	// this plan installs on the nodes. Empty when the plan installs no binaries.
 	BinaryPayload string
 	Workloads     []cluster.ComponentWorkload
+	// ConfigName is the ConfigMap the plan's image and workload configuration is read from,
+	// unless --config-configmap names another one. Empty means dma-config. A plan linked into
+	// the same binary as another one needs its own, since a workload configured for a component
+	// a plan does not declare fails that plan.
+	ConfigName string
 }
 
 // Plan is an ordered list of pre-baked migration steps between two DANM releases.
