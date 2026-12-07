@@ -47,17 +47,28 @@ func (registry *Registry) Get(id string) (Plan, error) {
 	return plan, nil
 }
 
-// Find returns the plan migrating between the two given releases.
+// Find returns the plan migrating between the two given releases. Several plans migrating between
+// the same releases have to be named by their ID.
 func (registry *Registry) Find(from, to string) (Plan, error) {
 	registry.mutex.RLock()
 	defer registry.mutex.RUnlock()
+	ids := []string{}
+	var found Plan
 	for _, plan := range registry.plans {
 		meta := plan.Meta()
 		if meta.From == from && meta.To == to {
-			return plan, nil
+			found = plan
+			ids = append(ids, meta.ID)
 		}
 	}
-	return nil, fmt.Errorf("there is no migration plan from %s to %s, run \"dma plans\" to see the known ones", from, to)
+	switch len(ids) {
+	case 0:
+		return nil, fmt.Errorf("there is no migration plan from %s to %s, run \"dma plans\" to see the known ones", from, to)
+	case 1:
+		return found, nil
+	}
+	sort.Strings(ids)
+	return nil, fmt.Errorf("plans %s all migrate from %s to %s, name one with --plan", strings.Join(ids, ", "), from, to)
 }
 
 // All returns every registered plan, ordered by plan ID.

@@ -429,7 +429,8 @@ after step 6 needs a rollback of step 6, a re-tag, and a re-run, as for the MTU.
 ### 5.1 Repository layout
 
 ```
-cmd/dma/dma.go                thin main, cobra root command
+cmd/dma/dma.go                thin main over pkg/dma/cli
+pkg/dma/cli/                  cobra command tree, importable by binaries adding plans of their own
 pkg/dma/engine/               Plan and Step interfaces, registry, runner, confirmation
 pkg/dma/state/                ConfigMap-backed state store
 pkg/dma/cluster/              shared clients and resolvers
@@ -438,6 +439,14 @@ integration/manifests/dma/    Pod, ServiceAccount, ClusterRole, ClusterRoleBindi
 scm/build/Dockerfile          new `dma` target, carries /payload/4.4/{danm,fakeipam}
 build_dma.sh
 ```
+
+`pkg/dma/cli` runs every plan linked into the binary. A binary carrying plans of its own, such as
+a vendor fork's companion plan, is a main package importing its plan packages and calling
+`cli.Main`. Built as `/usr/local/bin/dma` on top of the `dma` image, it replaces the
+upstream binary, which the shim, CNI copier and canary start from the assistant's own image. Such
+a plan sets `PlanMeta.ConfigName`, since a workload configured in `dma-config` for a component the
+upstream plan does not declare fails the upstream plan; `--config-configmap` overrides it.
+
 
 This mirrors the existing `cmd/<name>` plus `pkg/<name>` convention used by `cleaner` and
 `policer`.
@@ -478,6 +487,7 @@ type PlanMeta struct {
     Description   string
     Components    []string // image-bearing workloads this plan rolls
     BinaryPayload string   // "4.4" -> /payload/4.4/{danm,fakeipam}
+    ConfigName    string   // configuration ConfigMap, empty means dma-config
 }
 
 type Plan interface {
