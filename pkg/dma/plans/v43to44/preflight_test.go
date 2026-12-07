@@ -671,3 +671,37 @@ func TestForceDoesNotAcceptPrunedFields(t *testing.T) {
 	handle, _ := fixture.handle(t)
 	expectFailure(t, execute(t, handle), "app/stray", "spec.Options.legacy_flag")
 }
+
+func TestPreflightFailsOnVxlanAboveLimit(t *testing.T) {
+	alloc, err := bitarray.NewBitArray(1000001)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alloc.Set(100500)
+	fixture := productionFixture(t)
+	fixture.options.AcceptDefaultMtu = true
+	fixture.objects[kindTenantConfig] = []map[string]any{object(kindTenantConfig, "", "danm-tenant-config", map[string]any{
+		"hostDevices": []any{map[string]any{"name": "ens3", "vniType": "vxlan", "vniRange": "1-200000", "alloc": alloc.Encode()}},
+	})}
+	fixture.add(kindTenantNetwork, network(kindTenantNetwork, "app", "high", map[string]any{MtuTagKey: "1500"},
+		map[string]any{"host_device": "ens3", "vxlan": int64(100500)}))
+	handle, _ := fixture.handle(t)
+	expectFailure(t, execute(t, handle), "VxLANs 100001-200000", "allocated above the limit: 100500", "app/high (VxLAN 100500)")
+}
+
+func TestPreflightAcceptsALongVxlanBitmaskWithinTheLimit(t *testing.T) {
+	alloc, err := bitarray.NewBitArray(1000001)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alloc.Set(4500)
+	fixture := productionFixture(t)
+	fixture.options.AcceptDefaultMtu = true
+	fixture.objects[kindTenantConfig] = []map[string]any{object(kindTenantConfig, "", "danm-tenant-config", map[string]any{
+		"hostDevices": []any{map[string]any{"name": "ens3", "vniType": "vxlan", "vniRange": "1-5000", "alloc": alloc.Encode()}},
+	})}
+	handle, _ := fixture.handle(t)
+	if err := execute(t, handle); err != nil {
+		t.Fatalf("a fork sized VxLAN bitmask within the limit failed preflight: %v", err)
+	}
+}

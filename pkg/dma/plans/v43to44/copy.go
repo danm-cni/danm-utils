@@ -22,11 +22,13 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/tools/pager"
+	"k8s.io/utils/cpuset"
 )
 
 const (
 	MaxAllowedVniVxlan = 100000
 	vniTypeVxlan       = "vxlan"
+	vniTypeVlan        = "vlan"
 )
 
 const frozenGroupWarning = "from now on, changes to " + OldGroup + " network objects and TenantConfigs are not carried over to " + NewGroup +
@@ -296,8 +298,7 @@ func copiedVniAlloc(name string, device danmtypes.IfaceProfile) (string, error) 
 	if device.Alloc == "" || !strings.EqualFold(device.VniType, vniTypeVxlan) {
 		return device.Alloc, nil
 	}
-	decoded, err := base64.StdEncoding.DecodeString(device.Alloc)
-	if err != nil {
+	if _, err := base64.StdEncoding.DecodeString(device.Alloc); err != nil {
 		return "", fmt.Errorf("the VNI allocation of device %s of TenantConfig %s is not a valid bitmask: %w", device.Name, name, err)
 	}
 	source := bitarray.NewBitArrayFromBase64(device.Alloc)
@@ -305,11 +306,13 @@ func copiedVniAlloc(name string, device danmtypes.IfaceProfile) (string, error) 
 	if err != nil {
 		return "", fmt.Errorf("the VxLAN VNI bitmask of device %s of TenantConfig %s cannot be created: %w", device.Name, name, err)
 	}
-	if len(decoded)*8 > int(target.Len()) {
-		return "", fmt.Errorf("the VNI allocation of device %s of TenantConfig %s holds %d bits, more than the %d bits DANM %s allows",
-			device.Name, name, len(decoded)*8, target.Len(), TargetRelease)
+	// A source bitmask may be longer than the target, as DANM forks size it for their own
+	// VNI limit. Only the VNIs actually allocated have to fit.
+	if above := allocatedAbove(device.Alloc, MaxAllowedVniVxlan); len(above) > 0 {
+		return "", fmt.Errorf("the VNI allocation of device %s of TenantConfig %s holds VNIs %s, above the DANM %s limit of %d",
+			device.Name, name, cpuset.New(above...).String(), TargetRelease, MaxAllowedVniVxlan)
 	}
-	for vni := uint32(0); vni < source.Len(); vni++ {
+	for vni := uint32(0); vni < source.Len() && vni < target.Len(); vni++ {
 		if source.Get(vni) {
 			target.Set(vni)
 		}

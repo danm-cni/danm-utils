@@ -48,10 +48,14 @@ func (resyncAndVerify) Execute(ctx context.Context, handle *cluster.Handle) erro
 	if handle.Mode == cluster.ModeUnknown {
 		return errors.New("the deployment mode is unknown, run step 1 first or name the mode with --mode")
 	}
-	if err := resyncNetworkObjects(ctx, handle); err != nil {
+	holders, err := collectLiveHolders(ctx, handle)
+	if err != nil {
 		return err
 	}
-	if err := resyncEndpoints(ctx, handle); err != nil {
+	if err := resyncNetworkObjects(ctx, handle, holders); err != nil {
+		return err
+	}
+	if err := resyncEndpoints(ctx, handle, holders); err != nil {
 		return err
 	}
 	if err := resyncPods(ctx, handle); err != nil {
@@ -76,7 +80,7 @@ func (resyncAndVerify) Rollback(ctx context.Context, handle *cluster.Handle) err
 	return err
 }
 
-func resyncNetworkObjects(ctx context.Context, handle *cluster.Handle) error {
+func resyncNetworkObjects(ctx context.Context, handle *cluster.Handle, holders *liveHolders) error {
 	for _, kind := range networkKinds(handle.Mode) {
 		target, err := targetSchema(handle.Mode, kind)
 		if err != nil {
@@ -103,7 +107,7 @@ func resyncNetworkObjects(ctx context.Context, handle *cluster.Handle) error {
 			if err != nil {
 				return fmt.Errorf("cannot read %s %s of the %s group: %w", kind.Kind, name, NewGroup, err)
 			}
-			written, drift, err := resyncObject(ctx, handle, kind, desired, existing)
+			written, drift, err := resyncObject(ctx, handle, holders, kind, desired, existing)
 			if err != nil {
 				return err
 			}
@@ -136,14 +140,14 @@ func resyncNetworkObjects(ctx context.Context, handle *cluster.Handle) error {
 	return nil
 }
 
-func resyncObject(ctx context.Context, handle *cluster.Handle, kind apiKind, desired, existing *unstructured.Unstructured) (bool, bool, error) {
+func resyncObject(ctx context.Context, handle *cluster.Handle, holders *liveHolders, kind apiKind, desired, existing *unstructured.Unstructured) (bool, bool, error) {
 	if kind == kindTenantConfig {
-		return resyncTenantConfig(ctx, handle, desired, existing)
+		return resyncTenantConfig(ctx, handle, holders, desired, existing)
 	}
-	return resyncNetwork(ctx, handle, kind, desired, existing)
+	return resyncNetwork(ctx, handle, holders, kind, desired, existing)
 }
 
-func resyncNetwork(ctx context.Context, handle *cluster.Handle, kind apiKind, desired, existing *unstructured.Unstructured) (bool, bool, error) {
+func resyncNetwork(ctx context.Context, handle *cluster.Handle, holders *liveHolders, kind apiKind, desired, existing *unstructured.Unstructured) (bool, bool, error) {
 	source, copied := &danmtypes.DanmNet{}, &danmtypes.DanmNet{}
 	if err := decodeObjectInto(kind, desired, source); err != nil {
 		return false, false, err
@@ -151,6 +155,8 @@ func resyncNetwork(ctx context.Context, handle *cluster.Handle, kind apiKind, de
 	if err := decodeObjectInto(kind, existing, copied); err != nil {
 		return false, false, err
 	}
+	source.Kind = kind.Kind
+	holders.adjustNetwork(source)
 	drift := !networksMatchOutsideIpam(source, copied)
 	if networkIpamMatches(source, copied) {
 		return false, drift, nil
@@ -167,7 +173,7 @@ func resyncNetwork(ctx context.Context, handle *cluster.Handle, kind apiKind, de
 	return true, drift, nil
 }
 
-func resyncTenantConfig(ctx context.Context, handle *cluster.Handle, desired, existing *unstructured.Unstructured) (bool, bool, error) {
+func resyncTenantConfig(ctx context.Context, handle *cluster.Handle, holders *liveHolders, desired, existing *unstructured.Unstructured) (bool, bool, error) {
 	source, copied := &danmtypes.TenantConfig{}, &danmtypes.TenantConfig{}
 	if err := decodeObjectInto(kindTenantConfig, desired, source); err != nil {
 		return false, false, err
@@ -175,6 +181,7 @@ func resyncTenantConfig(ctx context.Context, handle *cluster.Handle, desired, ex
 	if err := decodeObjectInto(kindTenantConfig, existing, copied); err != nil {
 		return false, false, err
 	}
+	holders.adjustTenantConfig(handle, source)
 	drift := !tenantConfigsMatchOutsideIpam(source, copied)
 	allocs := map[string]string{}
 	for _, device := range source.HostDevices {
@@ -287,7 +294,7 @@ func setTenantConfigAllocs(item *unstructured.Unstructured, allocs map[string]st
 	return nil
 }
 
-func resyncEndpoints(ctx context.Context, handle *cluster.Handle) error {
+func resyncEndpoints(ctx context.Context, handle *cluster.Handle, holders *liveHolders) error {
 	target, err := targetSchema(handle.Mode, kindDanmEp)
 	if err != nil {
 		return err
@@ -301,9 +308,15 @@ func resyncEndpoints(ctx context.Context, handle *cluster.Handle) error {
 		return err
 	}
 	sources := map[string]bool{}
-	created, updated, deleted := 0, 0, 0
+	created, updated, deleted, dead := 0, 0, 0, 0
 	err = eachObject(ctx, handle, kindDanmEp.OldResource(), func(item *unstructured.Unstructured) error {
 		name := objectName(item.GetNamespace(), item.GetName())
+		if holders.deadEndpoints[name] {
+			// The Pod is gone. Its copy was deleted by the 4.4 CNI on CNI DEL, or is left
+			// dangling; neither is carried over, so that the release of its address holds.
+			dead++
+			return nil
+		}
 		sources[name] = true
 		endpoint := &danmtypes.DanmEp{}
 		if err := decodeObjectInto(kindDanmEp, item, endpoint); err != nil {
@@ -370,7 +383,8 @@ func resyncEndpoints(ctx context.Context, handle *cluster.Handle) error {
 	if err != nil {
 		return err
 	}
-	handle.Printf("DanmEps: %d created, %d updated, %d deleted.", created, updated, deleted)
+	handle.Printf("DanmEps: %d created, %d updated, %d deleted, %d of the %s group belong to Pods which are gone and are not carried over.",
+		created, updated, deleted, dead, OldGroup)
 	return nil
 }
 

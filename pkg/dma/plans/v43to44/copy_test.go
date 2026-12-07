@@ -6,11 +6,13 @@ import (
 	"encoding/base64"
 	"io"
 	"log"
+	"strings"
 	"testing"
 
 	"github.com/danm-cni/danm-utils/pkg/dma/cluster"
 	"github.com/danm-cni/danm-utils/pkg/dma/engine"
 	"github.com/danm-cni/danm-utils/pkg/dma/state"
+	danmtypes "github.com/danm-cni/danm/crd/apis/danm/v1"
 	"github.com/danm-cni/danm/pkg/bitarray"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -284,5 +286,26 @@ func TestPlanAdvisesWhileTheOldGroupIsFrozen(t *testing.T) {
 	rows[1].Detected = engine.StateDone
 	if len(advisor.Advisories(rows)) != 0 {
 		t.Fatal("the plan still warns after the old group is removed")
+	}
+}
+
+func TestCopiedVniAllocAcceptsALongerSourceBitmask(t *testing.T) {
+	device := danmtypes.IfaceProfile{Name: "ens3", VniType: vniTypeVxlan, Alloc: vniAlloc(t, 1000001, 42, MaxAllowedVniVxlan)}
+	alloc, err := copiedVniAlloc("tconf", device)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bits := bitarray.NewBitArrayFromBase64(alloc); bits.Len() != (MaxAllowedVniVxlan+1+7)/8*8 {
+		t.Fatalf("the copied bitmask holds %d bits", bits.Len())
+	}
+	if set := setVnis(t, alloc); len(set) != 3 || set[1] != 42 || set[2] != MaxAllowedVniVxlan {
+		t.Fatalf("the copied bitmask holds %v", set)
+	}
+}
+
+func TestCopiedVniAllocRefusesVnisAboveTheLimit(t *testing.T) {
+	device := danmtypes.IfaceProfile{Name: "ens3", VniType: vniTypeVxlan, Alloc: vniAlloc(t, 1000001, 42, MaxAllowedVniVxlan+5)}
+	if _, err := copiedVniAlloc("tconf", device); err == nil || !strings.Contains(err.Error(), "100005") {
+		t.Fatalf("a VNI above the limit was not refused: %v", err)
 	}
 }

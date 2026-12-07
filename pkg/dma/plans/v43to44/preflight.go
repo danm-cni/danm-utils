@@ -169,7 +169,7 @@ func (check *preflight) run(ctx context.Context) error {
 		return err
 	}
 	if check.mode == cluster.ModeProduction {
-		check.verifyVlanRanges()
+		check.verifyVniRanges()
 	}
 	if err := check.verifyRipTags(ctx); err != nil {
 		return err
@@ -506,33 +506,57 @@ func (check *preflight) verifyCniConfig(ctx context.Context) error {
 	return nil
 }
 
-func (check *preflight) verifyVlanRanges() {
+// vniLimit is the highest VNI DANM 4.4 accepts for a VNI type, and how the operator calls its
+// VNIs. Every TenantConfig UPDATE re-validates the vniRange of every entry against it.
+type vniLimit struct {
+	vniType string
+	max     int
+	noun    string
+	vni     func(*danmtypes.DanmNet) int
+}
+
+var vniLimits = []vniLimit{
+	{vniType: vniTypeVlan, max: MaxAllowedVniVlan, noun: "VLAN", vni: func(network *danmtypes.DanmNet) int { return network.Spec.Options.Vlan }},
+	{vniType: vniTypeVxlan, max: MaxAllowedVniVxlan, noun: "VxLAN", vni: func(network *danmtypes.DanmNet) int { return network.Spec.Options.Vxlan }},
+}
+
+// verifyVniRanges fails on every TenantConfig entry whose vniRange, or whose allocation, reaches
+// above the DANM 4.4 limit of its VNI type. Upstream 4.3 never allowed either for VxLAN, but a
+// DANM fork may have.
+func (check *preflight) verifyVniRanges() {
 	for _, tenantConfig := range check.sources.tenantConfigs {
 		for _, device := range tenantConfig.HostDevices {
-			if device.VniType != "vlan" || device.VniRange == "" {
-				continue
-			}
-			vnis, err := cpuset.Parse(device.VniRange)
-			if err != nil {
-				check.fail("TenantConfig %s has the unparseable vniRange %q for the vlan entry of host device %s: %s", tenantConfig.Name, device.VniRange, device.Name, err.Error())
-				continue
-			}
-			above := []int{}
-			for _, vni := range vnis.List() {
-				if vni > MaxAllowedVniVlan {
-					above = append(above, vni)
+			for _, limit := range vniLimits {
+				if device.VniType == limit.vniType {
+					check.verifyVniRange(tenantConfig.Name, device, limit)
 				}
 			}
-			if len(above) == 0 {
-				continue
-			}
-			allocated := allocatedAbove(device.Alloc, MaxAllowedVniVlan)
-			check.fail("TenantConfig %s has the vniRange %s for the vlan entry of host device %s, which reaches above the DANM 4.4 limit of %d with VLANs %s. "+
-				"VLANs allocated above the limit: %s, held by TenantNetworks: %s. Move those TenantNetworks to a lower VLAN, then trim the vniRange, both in the %s group",
-				tenantConfig.Name, device.VniRange, device.Name, MaxAllowedVniVlan, cpuset.New(above...).String(),
-				orNone(cpuset.New(allocated...).String()), orNone(strings.Join(check.vlanHolders(device.Name, allocated), ", ")), OldGroup)
 		}
 	}
+}
+
+func (check *preflight) verifyVniRange(tenantConfig string, device danmtypes.IfaceProfile, limit vniLimit) {
+	above := []int{}
+	if device.VniRange != "" {
+		vnis, err := cpuset.Parse(device.VniRange)
+		if err != nil {
+			check.fail("TenantConfig %s has the unparseable vniRange %q for the %s entry of host device %s: %s", tenantConfig, device.VniRange, device.VniType, device.Name, err.Error())
+			return
+		}
+		for _, vni := range vnis.List() {
+			if vni > limit.max {
+				above = append(above, vni)
+			}
+		}
+	}
+	allocated := allocatedAbove(device.Alloc, limit.max)
+	if len(above) == 0 && len(allocated) == 0 {
+		return
+	}
+	check.fail("TenantConfig %s has the vniRange %s for the %s entry of host device %s, which reaches above the DANM %s limit of %d with %ss %s. "+
+		"%ss allocated above the limit: %s, held by TenantNetworks: %s. Move those TenantNetworks to a lower %s, then trim the vniRange, both in the %s group",
+		tenantConfig, orNone(device.VniRange), device.VniType, device.Name, TargetRelease, limit.max, limit.noun, orNone(cpuset.New(above...).String()),
+		limit.noun, orNone(cpuset.New(allocated...).String()), orNone(strings.Join(check.vniHolders(device.Name, allocated, limit), ", ")), limit.noun, OldGroup)
 }
 
 func allocatedAbove(alloc string, limit int) []int {
@@ -549,15 +573,15 @@ func allocatedAbove(alloc string, limit int) []int {
 	return allocated
 }
 
-func (check *preflight) vlanHolders(device string, vlans []int) []string {
+func (check *preflight) vniHolders(device string, vnis []int, limit vniLimit) []string {
 	wanted := map[int]bool{}
-	for _, vlan := range vlans {
-		wanted[vlan] = true
+	for _, vni := range vnis {
+		wanted[vni] = true
 	}
 	holders := []string{}
 	for _, network := range check.sources.networks {
-		if network.Kind == kindTenantNetwork.Kind && wanted[network.Spec.Options.Vlan] && networkDevice(network) == device {
-			holders = append(holders, objectName(network.Namespace, network.Name)+" (VLAN "+strconv.Itoa(network.Spec.Options.Vlan)+")")
+		if vni := limit.vni(network); network.Kind == kindTenantNetwork.Kind && wanted[vni] && networkDevice(network) == device {
+			holders = append(holders, objectName(network.Namespace, network.Name)+" ("+limit.noun+" "+strconv.Itoa(vni)+")")
 		}
 	}
 	sort.Strings(holders)

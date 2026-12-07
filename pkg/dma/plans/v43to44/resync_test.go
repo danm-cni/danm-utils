@@ -249,8 +249,126 @@ func TestResyncCarriesVniAllocationOver(t *testing.T) {
 	}
 }
 
-func TestResyncSynchronisesDanmEps(t *testing.T) {
+// appPods returns Pods of the given names in the "app" namespace, the Pods the DanmEps of
+// these tests belong to.
+func appPods(names ...string) []k8sruntime.Object {
+	pods := []k8sruntime.Object{}
+	for _, name := range names {
+		pods = append(pods, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: name}})
+	}
+	return pods
+}
+
+func networkAlloc(t *testing.T, handle *cluster.Handle, namespace, name string) []uint32 {
+	t.Helper()
+	copied := readCopy(t, handle, kindTenantNetwork, namespace, name)
+	alloc, _, err := unstructured.NestedString(copied.Object, "spec", "Options", "alloc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return setVnis(t, alloc)
+}
+
+func TestResyncKeepsAddressesTheNewCniHandedOut(t *testing.T) {
+	handle, _ := resyncHandle(t, cluster.ModeProduction, appPods("old-pod", "native-pod")...)
+	ctx := context.Background()
+	createSource(t, handle, kindTenantNetwork, "app", "internal", nil, networkContent(vniAlloc(t, 256, 9), "10.0.0.9", 1500))
+	createCopy(t, handle, kindTenantNetwork, "app", "internal", nil, networkContent(vniAlloc(t, 256, 9, 12), "10.0.0.12", 1500))
+	createSource(t, handle, kindDanmEp, "app", "old-ep", nil, endpointContent("10.0.0.9/24", "old-pod"))
+	createCopy(t, handle, kindDanmEp, "app", "native-ep", nil, endpointContent("10.0.0.12/24", "native-pod"))
+	if err := (resyncAndVerify{}).Execute(ctx, handle); err != nil {
+		t.Fatal(err)
+	}
+	if bits := networkAlloc(t, handle, "app", "internal"); len(bits) != 3 || bits[1] != 9 || bits[2] != 12 {
+		t.Fatalf("the carried over allocation holds %v, the address the 4.4 CNI handed out was freed", bits)
+	}
+}
+
+func TestResyncReleasesAddressesOfGonePods(t *testing.T) {
+	handle, out := resyncHandle(t, cluster.ModeProduction, appPods("live-pod", "sharing-pod")...)
+	ctx := context.Background()
+	createSource(t, handle, kindTenantNetwork, "app", "internal", nil, networkContent(vniAlloc(t, 256, 9, 10, 11), "10.0.0.11", 1500))
+	createCopy(t, handle, kindTenantNetwork, "app", "internal", nil, networkContent(vniAlloc(t, 256, 9, 11), "10.0.0.11", 1500))
+	createSource(t, handle, kindDanmEp, "app", "live-ep", nil, endpointContent("10.0.0.9/24", "live-pod"))
+	createSource(t, handle, kindDanmEp, "app", "gone-ep", nil, endpointContent("10.0.0.10/24", "gone-pod"))
+	createSource(t, handle, kindDanmEp, "app", "shared-gone-ep", nil, endpointContent("10.0.0.11/24", "shared-gone-pod"))
+	createSource(t, handle, kindDanmEp, "app", "sharing-ep", nil, endpointContent("10.0.0.11/24", "sharing-pod"))
+	createCopy(t, handle, kindDanmEp, "app", "shared-gone-ep",
+		map[string]any{"annotations": map[string]any{EpCopiedMarkerKey: PlanID}}, endpointContent("10.0.0.11/24", "shared-gone-pod"))
+	if err := (resyncAndVerify{}).Execute(ctx, handle); err != nil {
+		t.Fatal(err)
+	}
+	if bits := networkAlloc(t, handle, "app", "internal"); len(bits) != 3 || bits[1] != 9 || bits[2] != 11 {
+		t.Fatalf("the carried over allocation holds %v, want the addresses of live Pods only", bits)
+	}
+	endpoints := objectClient(handle, kindDanmEp, kindDanmEp.NewResource(), "app")
+	for _, name := range []string{"gone-ep", "shared-gone-ep"} {
+		if _, err := endpoints.Get(ctx, name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("the DanmEp %s of a gone Pod was carried over: %v", name, err)
+		}
+	}
+	readCopy(t, handle, kindDanmEp, "app", "sharing-ep")
+	if !strings.Contains(out.String(), "2 of the danm.k8s.io group belong to Pods which are gone") {
+		t.Fatalf("the gone Pods are not reported: %s", out.String())
+	}
+}
+
+func TestResyncTreatsARecreatedPodAsGone(t *testing.T) {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "web-0", UID: "second"}}
+	handle, _ := resyncHandle(t, cluster.ModeProduction, pod)
+	ctx := context.Background()
+	createSource(t, handle, kindTenantNetwork, "app", "internal", nil, networkContent(vniAlloc(t, 256, 9), "10.0.0.9", 1500))
+	createCopy(t, handle, kindTenantNetwork, "app", "internal", nil, networkContent(vniAlloc(t, 256, 9), "10.0.0.9", 1500))
+	content := endpointContent("10.0.0.9/24", "web-0")
+	content["spec"].(map[string]any)["PodUID"] = "first"
+	createSource(t, handle, kindDanmEp, "app", "web-0-ep", nil, content)
+	if err := (resyncAndVerify{}).Execute(ctx, handle); err != nil {
+		t.Fatal(err)
+	}
+	if bits := networkAlloc(t, handle, "app", "internal"); len(bits) != 1 || bits[0] != 0 {
+		t.Fatalf("the address of the previous incarnation of the Pod is still allocated: %v", bits)
+	}
+}
+
+func TestResyncKeepsVnisTheNewWebhookReserved(t *testing.T) {
 	handle, _ := resyncHandle(t, cluster.ModeProduction)
+	ctx := context.Background()
+	devices := func(vxlan, vlan string) map[string]any {
+		return map[string]any{"hostDevices": []any{
+			map[string]any{"name": "ens3", "vniType": "vxlan", "vniRange": "1-4000", "alloc": vxlan},
+			map[string]any{"name": "ens4", "vniType": "vlan", "vniRange": "1-100", "alloc": vlan},
+		}}
+	}
+	createSource(t, handle, kindTenantConfig, "", "tconf", nil, devices(vniAlloc(t, 5001, 10), vniAlloc(t, 5001, 5)))
+	createCopy(t, handle, kindTenantConfig, "", "tconf", nil, devices(vniAlloc(t, MaxAllowedVniVxlan+1, 10, 77), vniAlloc(t, 5001, 5, 8)))
+	withVni := func(device, field string, vni int64) map[string]any {
+		content := networkContent("", "", 0)
+		options := content["spec"].(map[string]any)["Options"].(map[string]any)
+		options["host_device"] = device
+		options[field] = vni
+		return content
+	}
+	createCopy(t, handle, kindTenantNetwork, "tenant", "vxlan-after-cutover", nil, withVni("ens3", "vxlan", 77))
+	createCopy(t, handle, kindTenantNetwork, "tenant", "vlan-after-cutover", nil, withVni("ens4", "vlan", 8))
+	if err := (resyncAndVerify{}).Execute(ctx, handle); err != nil {
+		t.Fatal(err)
+	}
+	list, _, err := unstructured.NestedSlice(readCopy(t, handle, kindTenantConfig, "", "tconf").Object, "hostDevices")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vxlan, _ := list[0].(map[string]any)["alloc"].(string)
+	if vnis := setVnis(t, vxlan); len(vnis) != 3 || vnis[1] != 10 || vnis[2] != 77 {
+		t.Fatalf("the VxLAN allocation holds %v, the VNI the 4.4 webhook reserved was freed", vnis)
+	}
+	vlan, _ := list[1].(map[string]any)["alloc"].(string)
+	if vnis := setVnis(t, vlan); len(vnis) != 3 || vnis[1] != 5 || vnis[2] != 8 {
+		t.Fatalf("the VLAN allocation holds %v, the VNI the 4.4 webhook reserved was freed", vnis)
+	}
+}
+
+func TestResyncSynchronisesDanmEps(t *testing.T) {
+	handle, _ := resyncHandle(t, cluster.ModeProduction, appPods("fresh-pod", "known-pod", "native-pod")...)
 	ctx := context.Background()
 	createSource(t, handle, kindDanmEp, "app", "fresh-ep", nil, endpointContent("10.0.0.9/24", "fresh-pod"))
 	createSource(t, handle, kindDanmEp, "app", "known-ep", nil, endpointContent("10.0.0.10/24", "known-pod"))
@@ -281,7 +399,7 @@ func TestResyncSynchronisesDanmEps(t *testing.T) {
 }
 
 func TestResyncKeepsAndReplicatesRipRefs(t *testing.T) {
-	handle, out := resyncHandle(t, cluster.ModeProduction)
+	handle, out := resyncHandle(t, cluster.ModeProduction, appPods("new-pod", "lost-pod", "old-pod")...)
 	ctx := context.Background()
 	recordStep9Rips(t, handle, recordedRip{Namespace: "app", Name: "shared-rip"})
 	createCopy(t, handle, kindReservedIP, "app", "shared-rip", nil, map[string]any{"spec": map[string]any{
