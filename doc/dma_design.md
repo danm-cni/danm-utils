@@ -1359,7 +1359,6 @@ change made. Step 1 runs the same checks on the tags present at that time, as ea
 
 - The name is a valid label value, and not `dynamic`.
 - The `DanmEp`'s network is a `TenantNetwork` or `ClusterNetwork` whose name is a valid label value.
-  A `ClusterNetwork` also needs the `reservedIp` privilege in the `TenantConfig`.
 - The tagged family has an address on the `DanmEp`, it is not `none`, it lies inside the
   network's CIDR for that family, and the network is L3 for that family (non-empty `alloc` or
   `alloc6`).

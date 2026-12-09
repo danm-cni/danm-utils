@@ -30,7 +30,6 @@ type ripSources struct {
 	tagged   []*danmtypes.DanmEp
 	byName   map[string]*danmtypes.DanmEp
 	networks map[networkKey]*danmtypes.DanmNet
-	configs  []*danmtypes.TenantConfig
 }
 
 type replicateReservedIps struct{}
@@ -56,7 +55,7 @@ func (replicateReservedIps) Detect(ctx context.Context, handle *cluster.Handle) 
 	if err != nil {
 		return engine.StateNotStarted, err
 	}
-	planned, _ := planReservedIps(sources.tagged, sources.networks, sources.configs)
+	planned, _ := planReservedIps(sources.tagged, sources.networks)
 	if len(planned) == 0 {
 		return engine.StateDone, nil
 	}
@@ -100,7 +99,7 @@ func (replicateReservedIps) Execute(ctx context.Context, handle *cluster.Handle)
 	if err != nil {
 		return err
 	}
-	planned, problems := planReservedIps(sources.tagged, sources.networks, sources.configs)
+	planned, problems := planReservedIps(sources.tagged, sources.networks)
 	if len(problems) > 0 {
 		return ripFailure(problems)
 	}
@@ -219,17 +218,6 @@ func gatherRipSources(ctx context.Context, handle *cluster.Handle) (*ripSources,
 		if err != nil {
 			return nil, err
 		}
-	}
-	err = eachObject(ctx, handle, kindTenantConfig.OldResource(), func(item *unstructured.Unstructured) error {
-		config := &danmtypes.TenantConfig{}
-		if err := decodeObjectInto(kindTenantConfig, item, config); err != nil {
-			return err
-		}
-		sources.configs = append(sources.configs, config)
-		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
 	return sources, nil
 }

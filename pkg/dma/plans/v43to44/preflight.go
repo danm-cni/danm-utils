@@ -605,7 +605,7 @@ func (check *preflight) verifyRipTags(ctx context.Context) error {
 	for _, network := range check.sources.networks {
 		networks[keyOfNetwork(network)] = network
 	}
-	rips, problems := planReservedIps(tagged, networks, check.sources.tenantConfigs)
+	rips, problems := planReservedIps(tagged, networks)
 	for _, problem := range problems {
 		check.fail("%s", problem)
 	}

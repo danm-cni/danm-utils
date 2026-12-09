@@ -215,8 +215,7 @@ func productionFixture(t *testing.T) *fixture {
 		add(kindClusterNetwork, network(kindClusterNetwork, "", "external", nil,
 			map[string]any{"host_device": "ens5", "cidr": "10.1.0.0/24", "alloc": v4Alloc(t)})).
 		add(kindTenantConfig, object(kindTenantConfig, "", "danm-tenant-config", map[string]any{
-			"hostDevices":            []any{map[string]any{"name": "ens4", "vniType": "vlan", "vniRange": "500-600"}},
-			"allowedClusterNetworks": []any{map[string]any{"name": "external", "privileges": []any{"reservedIp"}}},
+			"hostDevices": []any{map[string]any{"name": "ens4", "vniType": "vlan", "vniRange": "500-600"}},
 		})).
 		add(kindDanmEp, danmEp("app", "pod1-eth1", "TenantNetwork", "internal", "10.0.0.5/24", nil))
 }
@@ -487,14 +486,14 @@ func TestPlanReservedIps(t *testing.T) {
 			problems: []string{"ReservedIPs exist only on TenantNetworks and ClusterNetworks"},
 		},
 		{
-			name:     "ClusterNetwork without the privilege",
-			eps:      []*danmtypes.DanmEp{taggedEp("a", "ClusterNetwork", "external", "10.1.0.5/24", "", map[string]string{RipTagV4: "a"})},
-			problems: []string{"is not granted the reservedIp privilege"},
+			name: "ClusterNetwork",
+			eps:  []*danmtypes.DanmEp{taggedEp("a", "ClusterNetwork", "external", "10.1.0.5/24", "", map[string]string{RipTagV4: "a"})},
+			rips: 1,
 		},
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			rips, problems := planReservedIps(testCase.eps, ripNetworks(), nil)
+			rips, problems := planReservedIps(testCase.eps, ripNetworks())
 			if len(rips) != testCase.rips {
 				t.Errorf("planned %d ReservedIPs, expected %d", len(rips), testCase.rips)
 			}

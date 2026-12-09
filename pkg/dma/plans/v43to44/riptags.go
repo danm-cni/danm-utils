@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	danmtypes "github.com/danm-cni/danm/crd/apis/danm/v1"
-	"github.com/danm-cni/danm/pkg/confman"
 	"github.com/danm-cni/danm/pkg/ipam"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
@@ -86,8 +85,8 @@ func isTagged(ep *danmtypes.DanmEp) bool {
 	return false
 }
 
-func planReservedIps(eps []*danmtypes.DanmEp, networks map[networkKey]*danmtypes.DanmNet, tenantConfigs []*danmtypes.TenantConfig) ([]*plannedRip, []string) {
-	planner := &ripPlanner{networks: networks, tenantConfigs: tenantConfigs, rips: map[string]*plannedRip{}}
+func planReservedIps(eps []*danmtypes.DanmEp, networks map[networkKey]*danmtypes.DanmNet) ([]*plannedRip, []string) {
+	planner := &ripPlanner{networks: networks, rips: map[string]*plannedRip{}}
 	sorted := append([]*danmtypes.DanmEp{}, eps...)
 	sort.Slice(sorted, func(i, j int) bool {
 		return objectName(sorted[i].Namespace, sorted[i].Name) < objectName(sorted[j].Namespace, sorted[j].Name)
@@ -101,10 +100,9 @@ func planReservedIps(eps []*danmtypes.DanmEp, networks map[networkKey]*danmtypes
 }
 
 type ripPlanner struct {
-	networks      map[networkKey]*danmtypes.DanmNet
-	tenantConfigs []*danmtypes.TenantConfig
-	rips          map[string]*plannedRip
-	problems      []string
+	networks map[networkKey]*danmtypes.DanmNet
+	rips     map[string]*plannedRip
+	problems []string
 }
 
 func (planner *ripPlanner) fail(format string, args ...any) {
@@ -183,28 +181,7 @@ func (planner *ripPlanner) network(ep *danmtypes.DanmEp, key string) (*danmtypes
 		planner.fail("DanmEp %s carries %s, but the name of its network %s is not a valid label value, which a ReservedIP needs: %s", epName, key, keyOfNetwork(network), strings.Join(problems, "; "))
 		return nil, false
 	}
-	if network.Kind == kindClusterNetwork.Kind && !planner.hasRipPrivilege(network.Name) {
-		planner.fail("DanmEp %s carries %s, but its network %s is not granted the %s privilege in the allowedClusterNetworks of the TenantConfig", epName, key, keyOfNetwork(network), confman.ReservedIpPrivilege)
-		return nil, false
-	}
 	return network, true
-}
-
-func (planner *ripPlanner) hasRipPrivilege(clusterNetwork string) bool {
-	if len(planner.tenantConfigs) == 0 {
-		return false
-	}
-	for _, allowed := range planner.tenantConfigs[0].AllowedCNets {
-		if allowed.Name != clusterNetwork {
-			continue
-		}
-		for _, privilege := range allowed.Privileges {
-			if privilege == confman.ReservedIpPrivilege {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func (planner *ripPlanner) address(ep *danmtypes.DanmEp, network *danmtypes.DanmNet, family ipFamily, key string) (net.IP, bool) {
