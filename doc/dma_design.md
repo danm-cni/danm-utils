@@ -963,13 +963,17 @@ Deploys a small mutating admission webhook, shipped in the `dma` image, that on 
 annotation `dma.danm.io/interfaces-copied: "shim"`.
 
 **New value.** The new key's value is a byte-for-byte copy of the old one. Networks, static
-addresses, `dynamic`, `none`, routes and every other field stay as they are, since 4.4 reads all of
-them the same way as 4.3; a static address stays a static address. The old key is never changed, so
-the 4.3 CNI keeps requesting exactly what it did.
+addresses, `dynamic`, `none`, routes and every other field 4.4 knows stay as they are, since 4.4
+reads all of them the same way as 4.3; a static address stays a static address. The old key is
+never changed, so the 4.3 CNI keeps requesting exactly what it did.
 
-The only exception is the ReservedIP rewrite of step 9, which can only take effect once step 9 has
+There are two exceptions. A key of an entry which 4.4's `datastructs.Interface` does not decode is
+dropped, with a note naming it: the 4.4 CNI decodes the annotation with `DisallowUnknownFields` and
+fails CNI ADD on any such key, while 4.3 builds, a DANM fork's own keys among them, may have
+accepted it. The keys are read from the struct, and matched case-insensitively as `encoding/json`
+does. The other is the ReservedIP rewrite of step 9, which can only take effect once step 9 has
 created ReservedIPs; until then, and always in lightweight mode, nothing exists for it to match and
-the shim's output is the plain copy. The shim applies the rewrite from the start, so that the Pods it
+the shim's output is the plain copy, less any unknown key. The shim applies the rewrite from the start, so that the Pods it
 admits after step 9 need no further action. The copy and the rewrite are one function in the plan
 package, shared by the shim, step 5, step 9 and step 13.
 

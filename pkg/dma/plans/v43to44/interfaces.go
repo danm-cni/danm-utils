@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"reflect"
 	"strings"
 
 	danmtypes "github.com/danm-cni/danm/crd/apis/danm/v1"
+	"github.com/danm-cni/danm/pkg/datastructs"
 )
 
 const (
@@ -42,6 +44,16 @@ func NewInterfaces(old, namespace string, rips []*danmtypes.ReservedIP) (string,
 	}
 	changed := false
 	notes := []string{}
+	for index, fields := range decoded {
+		kept, dropped := knownFields(fields)
+		if len(dropped) == 0 {
+			continue
+		}
+		decoded[index] = kept
+		changed = true
+		notes = append(notes, fmt.Sprintf("interface %d of a Pod of namespace %s: dropped %s, which the DANM %s CNI refuses",
+			index+1, namespace, strings.Join(dropped, ", "), TargetRelease))
+	}
 	for _, fields := range decoded {
 		candidates := ripCandidates(fields, namespace, rips)
 		if len(candidates) == 0 {
@@ -83,6 +95,51 @@ func NewInterfaces(old, namespace string, rips []*danmtypes.ReservedIP) (string,
 	}
 	buffer.WriteByte(']')
 	return buffer.String(), notes
+}
+
+// interfaceKeys are the keys the DANM 4.4 CNI decodes from an entry of the interfaces annotation,
+// the JSON names of datastructs.Interface. It decodes with DisallowUnknownFields, so an entry with
+// any other key fails CNI ADD.
+var interfaceKeys = func() []string {
+	keys := []string{}
+	fields := reflect.TypeFor[datastructs.Interface]()
+	for index := 0; index < fields.NumField(); index++ {
+		field := fields.Field(index)
+		if !field.IsExported() {
+			continue
+		}
+		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+		switch name {
+		case "-":
+			continue
+		case "":
+			name = field.Name
+		}
+		keys = append(keys, name)
+	}
+	return keys
+}()
+
+// knownFields splits the fields of an entry into those the DANM 4.4 CNI decodes and the names of
+// the others. encoding/json matches a key to a field name case-insensitively, and so does this.
+func knownFields(fields []objectField) ([]objectField, []string) {
+	kept := []objectField{}
+	dropped := []string{}
+	for _, field := range fields {
+		known := false
+		for _, key := range interfaceKeys {
+			if strings.EqualFold(key, field.key) {
+				known = true
+				break
+			}
+		}
+		if known {
+			kept = append(kept, field)
+		} else {
+			dropped = append(dropped, field.key)
+		}
+	}
+	return kept, dropped
 }
 
 func decodeObject(raw json.RawMessage) ([]objectField, error) {

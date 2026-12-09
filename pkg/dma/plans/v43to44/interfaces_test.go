@@ -1,10 +1,12 @@
 package v43to44
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
 	danmtypes "github.com/danm-cni/danm/crd/apis/danm/v1"
+	"github.com/danm-cni/danm/pkg/datastructs"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -53,8 +55,12 @@ func TestNewInterfaces(t *testing.T) {
 			expected: `[{"tenantNetwork":"shared","ip":"10.2.0.1"}]`, note: "twin-a, twin-b"},
 		{name: "not a list", old: `{"network":"internal"}`, expected: `{"network":"internal"}`},
 		{name: "not JSON", old: `internal`, expected: `internal`},
-		{name: "unknown fields are kept in order", old: `[{"zeta":1,"tenantNetwork":"internal","ip":"10.0.0.5","alpha":{"b":2,"a":1}}]`,
-			expected: `[{"zeta":1,"tenantNetwork":"internal","ip":"db","alpha":{"b":2,"a":1}}]`},
+		{name: "unknown fields are dropped", old: `[{"zeta":1,"tenantNetwork":"internal","ip":"10.0.0.5","alpha":{"b":2,"a":1}}]`,
+			expected: `[{"tenantNetwork":"internal","ip":"db"}]`, note: "interface 1 of a Pod of namespace app: dropped zeta, alpha"},
+		{name: "fork keys are dropped from the entry carrying them", old: `[{"network":"flannel"},{"tenantNetwork":"internal","ip":"10.0.0.6/24","mtu":1400,"nodeLocal":false,"vastServer":true}]`,
+			expected: `[{"network":"flannel"},{"tenantNetwork":"internal","ip":"10.0.0.6/24"}]`, note: "interface 2 of a Pod of namespace app: dropped mtu, nodeLocal, vastServer"},
+		{name: "known keys in any case and untagged fields are kept verbatim", old: `[{"TenantNetwork":"internal","IP":"10.0.0.6/24","Device":"eth9","sequenceid":2,"DefaultIfaceName":"eth0","proutes6":{}}]`,
+			expected: `[{"TenantNetwork":"internal","IP":"10.0.0.6/24","Device":"eth9","sequenceid":2,"DefaultIfaceName":"eth0","proutes6":{}}]`},
 	}
 	for _, testCase := range testCases {
 		value, notes := NewInterfaces(testCase.old, "app", rips)
@@ -67,6 +73,20 @@ func TestNewInterfaces(t *testing.T) {
 		if testCase.note == "" && len(notes) != 0 {
 			t.Errorf("%s: unexpected notes %v", testCase.name, notes)
 		}
+	}
+}
+
+func TestNewInterfacesDecodeAsTheCniDoes(t *testing.T) {
+	old := `[{"tenantNetwork":"internal","ip":"10.0.0.5/24","mtu":1400,"nodeLocal":true,"vastServer":false},{"clusterNetwork":"external","ip":"dynamic","proutes":{"10.9.0.0/16":"10.1.0.1"},"x":"y"}]`
+	value, _ := NewInterfaces(old, "app", []*danmtypes.ReservedIP{reservedIp("app", "db", "TenantNetwork", "internal", "10.0.0.5")})
+	decoder := json.NewDecoder(strings.NewReader(value))
+	decoder.DisallowUnknownFields()
+	interfaces := []datastructs.Interface{}
+	if err := decoder.Decode(&interfaces); err != nil {
+		t.Fatalf("the DANM %s CNI would refuse %s: %v", TargetRelease, value, err)
+	}
+	if len(interfaces) != 2 || interfaces[0].Ip != "db" || interfaces[1].Proutes["10.9.0.0/16"] != "10.1.0.1" {
+		t.Errorf("decoded %+v from %s", interfaces, value)
 	}
 }
 
