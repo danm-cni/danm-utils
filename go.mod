@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	github.com/containernetworking/plugins v1.9.1
-	github.com/danm-cni/danm v0.0.0-20261130145311-7320be4558bb
+	github.com/danm-cni/danm v0.0.0-20261209083527-cc1b21277b30
 	github.com/spf13/cobra v1.10.2
 	github.com/stretchr/testify v1.12.1
 	golang.org/x/term v0.47.0

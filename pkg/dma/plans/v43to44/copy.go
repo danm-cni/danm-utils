@@ -279,9 +279,8 @@ func transformedTenantConfig(source *unstructured.Unstructured) (*unstructured.U
 		return nil, err
 	}
 	copied := &danmtypes.TenantConfig{
-		ObjectMeta:   copiedMeta(tenantConfig.ObjectMeta),
-		NetworkIds:   tenantConfig.NetworkIds,
-		AllowedCNets: tenantConfig.AllowedCNets,
+		ObjectMeta: copiedMeta(tenantConfig.ObjectMeta),
+		NetworkIds: tenantConfig.NetworkIds,
 	}
 	for _, device := range tenantConfig.HostDevices {
 		alloc, err := copiedVniAlloc(tenantConfig.Name, device)
@@ -386,7 +385,7 @@ func tenantConfigsMatch(desired, existing *danmtypes.TenantConfig) bool {
 	if !metadataMatches(desired.ObjectMeta, existing.ObjectMeta) {
 		return false
 	}
-	if !equality.Semantic.DeepEqual(desired.NetworkIds, existing.NetworkIds) || !equality.Semantic.DeepEqual(desired.AllowedCNets, existing.AllowedCNets) {
+	if !equality.Semantic.DeepEqual(desired.NetworkIds, existing.NetworkIds) {
 		return false
 	}
 	if len(desired.HostDevices) != len(existing.HostDevices) {
